@@ -262,6 +262,21 @@ def compute_fixed_layout(analyzed):
     return layout, g
 
 
+def resolve_letter_png(letters_dir, key, case, variant):
+    """Letter art path; if the requested case's PNG is missing (e.g. kh-u-2),
+    reuse the other case's art (kh-l-2)."""
+    import os
+    p = os.path.join(letters_dir, f"{key}-{case}-{variant}.png")
+    if os.path.exists(p):
+        return p
+    other = "l" if case == "u" else "u"
+    alt = os.path.join(letters_dir, f"{key}-{other}-{variant}.png")
+    if os.path.exists(alt):
+        print(f"[fallback] {key}-{case}-{variant}.png not found -- using {key}-{other}-{variant}.png")
+        return alt
+    return p
+
+
 def draw_accumulation(page, given_items, full_layout, g, is_night, night_letters_dir):
     import os
     # dash centers on the FROZEN reference, not the current letter baseline,
@@ -274,7 +289,7 @@ def draw_accumulation(page, given_items, full_layout, g, is_night, night_letters
             if kind == "dash":
                 night_path = os.path.join(night_letters_dir, DASH_FILENAME)
             else:
-                night_path = os.path.join(night_letters_dir, f"{key}-{case}-{variant}.png")
+                night_path = resolve_letter_png(night_letters_dir, key, case, variant)
             if os.path.exists(night_path):
                 use_art = load_letter_art(night_path)
             else:
@@ -409,7 +424,7 @@ def build_letter_sequence(asset_root, letter_variants, gender, out_dir, caption_
             dash_png = os.path.join(letters_dir, DASH_FILENAME)
             name_sequence.append(('-', None, None, dash_png, 'dash'))
         else:
-            letter_png = os.path.join(letters_dir, f"{lv['key']}-{lv['case']}-{lv['variant']}.png")
+            letter_png = resolve_letter_png(letters_dir, lv['key'], lv['case'], lv['variant'])
             name_sequence.append((lv['key'], lv['case'], lv['variant'], letter_png, 'letter'))
 
     analyzed_all = []

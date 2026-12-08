@@ -11,7 +11,7 @@ from .hello import build_hello_test
 from .spread2_dedication import build_spread2
 from .spread3_intro import build_spread3
 from .spread4_gathering import build_spread4
-from .letters import build_letter_sequence
+from .letters import build_letter_sequence, resolve_letter_png
 from .farewell import build_farewell
 from .full_name_reveal import build_full_name_reveal
 
@@ -112,7 +112,7 @@ def stitch_all(asset_root, name, gender, dedication_text, photo_path,
     reveal_sequence = [
         "-" if lv['key'] == '-' else
         (lv['key'], lv['case'], lv['variant'],
-         os.path.join(night_letters_dir, f"{lv['key']}-{lv['case']}-{lv['variant']}.png"))
+         resolve_letter_png(night_letters_dir, lv['key'], lv['case'], lv['variant']))
         for lv in letter_variants
     ]
     build_full_name_reveal(os.path.join(spreads_dir, f"night_scene_{gender}.pdf"), reveal_sequence, reveal_out,
