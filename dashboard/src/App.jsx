@@ -1852,6 +1852,456 @@ function StatsPage() {
   );
 }
 
+// ─────────────────────────────────────────────────────────────────
+// Printing: which books went to the China printer in which order
+// (schema/migration_print_batches.sql). Paste the printer's message to
+// log a batch, add the tracking number and arrival in UB later.
+// "Needs attention" comes from the print_check view: paid books that
+// never went to the printer, printed books whose order is unpaid or
+// deleted, books printed twice, and shipments that are stuck.
+// ─────────────────────────────────────────────────────────────────
+const PRINT_SINCE = '2026-10-31T16:00:00Z';   // Nov 1, 2026 in Ulaanbaatar; batches are tracked from here
+
+// Plain Latin spelling, the way the printer writes names (Дөлгөөннаран -> dulguunnaran)
+const LATIN_SPELLING = {
+  а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'yo', ж: 'j', з: 'z', и: 'i', й: 'i', к: 'k', л: 'l',
+  м: 'm', н: 'n', о: 'o', ө: 'u', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ү: 'u', ф: 'f', х: 'h', ц: 'ts',
+  ч: 'ch', ш: 'sh', щ: 'sh', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya',
+};
+function nameKey(s) {
+  const latin = (s || '').toLowerCase().split('').map((ch) => LATIN_SPELLING[ch] ?? ch).join('');
+  return latin.replace(/kh/g, 'h').replace(/[^a-z]/g, '');
+}
+function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+  }
+  return d[a.length][b.length];
+}
+// How far the printer's spelling is from the order's name (0 = same). Also
+// tries the first word alone, so "Togtuun baby" still finds Тогтуун.
+function nameDistance(printerName, childName) {
+  const c = nameKey(childName);
+  const full = nameKey(printerName);
+  const first = nameKey(printerName.trim().split(/\s+/)[0]);
+  return Math.min(editDistance(full, c), editDistance(first, c));
+}
+
+// "261206-335261222510196: Dulguunnaran 62, Manduul 44" (+ optional "DPK317266208959")
+function parsePrinterMessage(text) {
+  const out = { printerNo: '', date: '', tracking: '', items: [] };
+  const no = text.match(/\b(\d{6})-\d{6,}\b/);
+  if (no) {
+    out.printerNo = no[0];
+    out.date = `20${no[1].slice(0, 2)}-${no[1].slice(2, 4)}-${no[1].slice(4, 6)}`;
+  }
+  const tr = text.match(/\b[A-Z]{2,4}\d{9,}\b/);
+  if (tr) out.tracking = tr[0];
+  const rest = text.replace(no ? no[0] : '', ' ').replace(tr ? tr[0] : '', ' ');
+  for (const part of rest.split(/[,\n;]+/)) {
+    const m = part.replace(/^[\s:–-]+/, '').trim().match(/^(.+?)\s+(\d{2,3})$/);
+    if (m) out.items.push({ printerName: m[1].trim(), pages: Number(m[2]) });
+  }
+  return out;
+}
+
+const todayStr = () => new Date().toLocaleDateString('en-CA');   // YYYY-MM-DD, local time
+
+const CHECK_LABELS = {
+  paid_not_sent: 'Paid, not sent to the printer',
+  sent_not_paid: 'At the printer, but order not paid',
+  sent_order_missing: 'At the printer, but order deleted',
+  sent_twice: 'In two batches',
+  no_tracking: 'No tracking number after 7 days',
+  not_arrived: 'Not arrived in UB after 21 days',
+};
+
+function batchState(b) {
+  if (b.arrived_date) return { key: 'arrived', label: 'Arrived in UB', color: '#4A8F5C' };
+  if (b.tracking_no) return { key: 'transit', label: 'On the way', color: '#6B9E78' };
+  return { key: 'waiting', label: 'Waiting to ship', color: THEME.gold };
+}
+
+function NewBatchForm({ orders, batchedNumbers, onSaved, onCancel }) {
+  const [text, setText] = useState('');
+  const [parsed, setParsed] = useState(null);
+  const [rows, setRows] = useState([]);
+  const [meta, setMeta] = useState({ printerNo: '', date: todayStr(), tracking: '', cny: '', mnt: '' });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  const paid = orders.filter((o) => o.status !== 'pending_payment');
+  const notYetSent = paid.filter((o) => !batchedNumbers.has(o.order_number));
+
+  function readMessage() {
+    const p = parsePrinterMessage(text);
+    const used = new Set();
+    const matched = p.items.map((it) => {
+      const ranked = notYetSent
+        .map((o) => ({ o, d: nameDistance(it.printerName, o.child_name) }))
+        .sort((a, b) => a.d - b.d || new Date(a.o.created_at) - new Date(b.o.created_at));
+      const limit = Math.max(2, Math.round(nameKey(it.printerName).length * 0.25));
+      const best = ranked.find((r) => r.d <= limit && !used.has(r.o.order_number));
+      if (best) used.add(best.o.order_number);
+      return { ...it, orderNumber: best ? best.o.order_number : '', reprint: false, guess: best ? best.d > 0 : false };
+    });
+    setParsed(p);
+    setRows(matched);
+    setMeta((m) => ({ ...m, printerNo: p.printerNo || m.printerNo, date: p.date || m.date, tracking: p.tracking || m.tracking }));
+    setError(null);
+  }
+
+  function setRow(i, patch) { setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...patch, guess: false } : r))); }
+
+  async function save() {
+    const missing = rows.filter((r) => !r.orderNumber && !r.reprint);
+    if (!rows.length) { setError('No books found in the message. Each book should look like "Manduul 44".'); return; }
+    if (missing.length) { setError(`Pick an order for ${missing.map((r) => r.printerName).join(', ')}, or tick Reprint.`); return; }
+    const numbers = rows.filter((r) => r.orderNumber && !r.reprint).map((r) => r.orderNumber);
+    if (new Set(numbers).size !== numbers.length) { setError('The same order is picked twice.'); return; }
+    setSaving(true); setError(null);
+    const { data: batch, error: e1 } = await supabase.from('print_batches').insert({
+      printer_order_no: meta.printerNo.trim() || null,
+      sent_date: meta.date || todayStr(),
+      cny: meta.cny === '' ? null : Number(meta.cny),
+      mnt_paid: meta.mnt === '' ? null : Number(meta.mnt),
+      tracking_no: meta.tracking.trim() || null,
+      shipped_date: meta.tracking.trim() ? todayStr() : null,
+    }).select().single();
+    if (e1) { setSaving(false); setError(e1.message); return; }
+    const { error: e2 } = await supabase.from('print_batch_items').insert(rows.map((r) => ({
+      batch_id: batch.id, order_number: r.orderNumber || null, printer_name: r.printerName,
+      pages: r.pages, is_reprint: r.reprint,
+    })));
+    if (e2) {
+      await supabase.from('print_batches').delete().eq('id', batch.id);
+      setSaving(false); setError(e2.message); return;
+    }
+    if (numbers.length) {
+      await supabase.from('orders').update({ status: 'sent_to_print' })
+        .in('order_number', numbers).in('status', ['new', 'generating', 'ready']);
+    }
+    setSaving(false);
+    onSaved();
+  }
+
+  const nameOf = (n) => orders.find((o) => o.order_number === n);
+  const small = { ...inputStyle, marginBottom: 0, padding: '7px 10px', fontSize: 13 };
+
+  return (
+    <div style={{ ...card, marginBottom: 20 }}>
+      <h2 style={{ ...heading, fontSize: 18, marginBottom: 12 }}>Add a printer order</h2>
+      <label style={labelStyle}>Paste the printer's message</label>
+      <textarea value={text} onChange={(e) => setText(e.target.value)} rows={4}
+                placeholder={'261206-335261222510196: Dulguunnaran 62, Manduul 44'}
+                style={{ ...inputStyle, fontFamily: 'monospace', resize: 'vertical' }} />
+      <div style={{ display: 'flex', gap: 8, marginBottom: parsed ? 18 : 0 }}>
+        <Button onClick={readMessage} disabled={!text.trim()}>Read message</Button>
+        <Button variant="ghost" onClick={onCancel}>Cancel</Button>
+      </div>
+
+      {parsed && (
+        <>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, marginBottom: 14 }}>
+            <div><label style={labelStyle}>Printer order no.</label>
+              <input style={small} value={meta.printerNo} onChange={(e) => setMeta({ ...meta, printerNo: e.target.value })} /></div>
+            <div><label style={labelStyle}>Date sent</label>
+              <input type="date" style={small} value={meta.date} onChange={(e) => setMeta({ ...meta, date: e.target.value })} /></div>
+            <div><label style={labelStyle}>CNY</label>
+              <input type="number" style={small} value={meta.cny} onChange={(e) => setMeta({ ...meta, cny: e.target.value })} /></div>
+            <div><label style={labelStyle}>₮ paid</label>
+              <input type="number" style={small} value={meta.mnt} onChange={(e) => setMeta({ ...meta, mnt: e.target.value })} /></div>
+            <div><label style={labelStyle}>Tracking no. (if shipped)</label>
+              <input style={small} value={meta.tracking} onChange={(e) => setMeta({ ...meta, tracking: e.target.value })} /></div>
+          </div>
+
+          <table width="100%" style={{ borderCollapse: 'collapse', marginBottom: 14 }}>
+            <thead><tr style={{ background: THEME.cream2 }}>
+              <th style={thStyle}>Printer wrote</th><th style={thStyle}>Pages</th><th style={thStyle}>Order</th><th style={thStyle}>Reprint</th>
+            </tr></thead>
+            <tbody>
+              {rows.map((r, i) => {
+                const o = nameOf(r.orderNumber);
+                const choices = r.reprint ? paid : notYetSent;
+                return (
+                  <tr key={i} style={{ borderTop: `1px solid ${THEME.border}` }}>
+                    <td style={{ ...tdStyle, fontWeight: 700 }}>{r.printerName}</td>
+                    <td style={tdStyle}>{r.pages}</td>
+                    <td style={tdStyle}>
+                      <select value={r.orderNumber} onChange={(e) => setRow(i, { orderNumber: e.target.value })}
+                              style={{ ...small, background: r.orderNumber ? (r.guess ? '#FFF6DA' : THEME.cream) : '#FBE3DD' }}>
+                        <option value="">{r.reprint ? '— reprint, order unknown —' : '— pick the order —'}</option>
+                        {choices.map((c) => (
+                          <option key={c.order_number} value={c.order_number}>
+                            {c.child_name} · {TIER_SHORT[c.tier] || c.tier} · {c.edition === 'new_year' ? 'New Year' : 'Classic'} · {c.order_number}
+                          </option>
+                        ))}
+                      </select>
+                      {o && r.guess && <div style={{ fontSize: 12, color: THEME.gold, marginTop: 4 }}>Closest name match — check it</div>}
+                      {!r.orderNumber && !r.reprint && <div style={{ fontSize: 12, color: THEME.danger, marginTop: 4 }}>No paid order with this name is waiting to print</div>}
+                    </td>
+                    <td style={tdStyle}>
+                      <input type="checkbox" checked={r.reprint} onChange={(e) => setRow(i, { reprint: e.target.checked })} />
+                    </td>
+                  </tr>
+                );
+              })}
+              {!rows.length && <tr><td colSpan={4} style={{ ...tdStyle, color: THEME.textSoft }}>No books found. Each book should look like "Manduul 44".</td></tr>}
+            </tbody>
+          </table>
+          {error && <p style={{ color: THEME.danger, fontSize: 13, marginBottom: 10 }}>{error}</p>}
+          <Button onClick={save} disabled={saving}>{saving ? 'Saving…' : `Save batch (${rows.length} books)`}</Button>
+          <p style={{ fontSize: 12, color: THEME.textSoft, marginTop: 10 }}>
+            Saving sets these orders to "Sent to print". Orders already shipped or delivered keep their status.
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+function BatchCard({ batch, ordersByNumber, onChanged, onOpenOrder }) {
+  const [open, setOpen] = useState(batchState(batch).key !== 'arrived');
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState({});
+  const [error, setError] = useState(null);
+  const st = batchState(batch);
+  const items = [...(batch.print_batch_items || [])].sort((a, b) => a.id - b.id);
+
+  function startEdit() {
+    setForm({
+      printer_order_no: batch.printer_order_no || '', sent_date: batch.sent_date || '', cny: batch.cny ?? '',
+      mnt_paid: batch.mnt_paid ?? '', tracking_no: batch.tracking_no || '', arrived_date: batch.arrived_date || '',
+      cargo_mnt: batch.cargo_mnt ?? '', notes: batch.notes || '',
+    });
+    setEditing(true); setError(null);
+  }
+  async function update(patch) {
+    const { error } = await supabase.from('print_batches').update(patch).eq('id', batch.id);
+    if (error) { setError(error.message); return false; }
+    onChanged(); return true;
+  }
+  async function saveEdit() {
+    const nul = (v) => (v === '' ? null : v);
+    const tracking = form.tracking_no.trim() || null;
+    const ok = await update({
+      printer_order_no: nul(form.printer_order_no.trim()), sent_date: form.sent_date, cny: nul(form.cny),
+      mnt_paid: nul(form.mnt_paid), tracking_no: tracking, arrived_date: nul(form.arrived_date),
+      cargo_mnt: nul(form.cargo_mnt), notes: nul(form.notes.trim()),
+      shipped_date: tracking ? (batch.shipped_date || todayStr()) : null,
+    });
+    if (ok) setEditing(false);
+  }
+  async function deleteBatch() {
+    if (!window.confirm('Delete this batch? The orders themselves are not changed.')) return;
+    const { error } = await supabase.from('print_batches').delete().eq('id', batch.id);
+    if (error) setError(error.message); else onChanged();
+  }
+  const small = { ...inputStyle, marginBottom: 0, padding: '7px 10px', fontSize: 13 };
+  const field = (key, label, type = 'text') => (
+    <div><label style={labelStyle}>{label}</label>
+      <input type={type} style={small} value={form[key]} onChange={(e) => setForm({ ...form, [key]: e.target.value })} /></div>
+  );
+
+  return (
+    <div style={{ ...card, padding: 20, marginBottom: 14 }}>
+      <div onClick={() => setOpen(!open)} style={{ cursor: 'pointer', display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <div>
+          <div style={{ ...heading, fontSize: 16 }}>
+            {open ? '▾' : '▸'} {fmtDate(batch.sent_date + 'T00:00:00')} · <span style={{ fontFamily: 'monospace', fontSize: 14 }}>{batch.printer_order_no || 'no printer no.'}</span>
+          </div>
+          <div style={{ fontSize: 13, color: THEME.textMid, marginTop: 6 }}>
+            {items.length} books · {batch.cny != null ? `${Number(batch.cny)} CNY · ` : ''}{fmtMnt(batch.mnt_paid)}
+            {batch.tracking_no && <> · Tracking <span style={{ fontFamily: 'monospace' }}>{batch.tracking_no}</span></>}
+            {batch.arrived_date && <> · Arrived {fmtDate(batch.arrived_date + 'T00:00:00')}</>}
+            {batch.cargo_mnt != null && <> · Cargo {fmtMnt(batch.cargo_mnt)}</>}
+          </div>
+          {batch.notes && <div style={{ fontSize: 12, color: THEME.textSoft, marginTop: 4 }}>{batch.notes}</div>}
+        </div>
+        <span style={{ alignSelf: 'flex-start', fontFamily: "'Comfortaa', cursive", fontWeight: 700, fontSize: 11, padding: '5px 14px', borderRadius: 100, background: `${st.color}1A`, color: st.color, whiteSpace: 'nowrap' }}>{st.label}</span>
+      </div>
+
+      {open && (
+        <div style={{ marginTop: 14 }}>
+          <table width="100%" style={{ borderCollapse: 'collapse' }}>
+            <tbody>
+              {items.map((it) => {
+                const o = ordersByNumber[it.order_number];
+                return (
+                  <tr key={it.id} style={{ borderTop: `1px solid ${THEME.border}` }}>
+                    <td style={{ ...tdStyle, fontWeight: 700 }}>
+                      {o ? o.child_name : it.printer_name}
+                      {it.is_reprint && <span style={{ marginLeft: 8, fontSize: 11, color: THEME.gold }}>↺ reprint</span>}
+                      {o && it.printer_name && <div style={{ fontWeight: 400, fontSize: 12, color: THEME.textSoft }}>printer: {it.printer_name}</div>}
+                    </td>
+                    <td style={tdStyle}>{it.pages ? `${it.pages} p` : ''}</td>
+                    <td style={tdStyle}>
+                      {it.order_number ? (
+                        <a href="#" onClick={(e) => { e.preventDefault(); onOpenOrder(it.order_number); }}
+                           style={{ color: THEME.terraDeep, fontFamily: 'monospace', fontSize: 12 }}>{it.order_number}</a>
+                      ) : <span style={{ color: THEME.textSoft }}>—</span>}
+                      {it.order_number && !o && <div style={{ fontSize: 12, color: THEME.danger }}>order not found</div>}
+                    </td>
+                    <td style={tdStyle}>{o ? `${TIER_SHORT[o.tier] || o.tier}` : ''}</td>
+                    <td style={tdStyle}>{o && <EditionTag order={o} />}</td>
+                    <td style={tdStyle}>{o && <StatusPill status={o.status} />}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+
+          {editing ? (
+            <div style={{ marginTop: 14 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, marginBottom: 12 }}>
+                {field('printer_order_no', 'Printer order no.')}
+                {field('sent_date', 'Date sent', 'date')}
+                {field('cny', 'CNY', 'number')}
+                {field('mnt_paid', '₮ paid', 'number')}
+                {field('tracking_no', 'Tracking no.')}
+                {field('arrived_date', 'Arrived in UB', 'date')}
+                {field('cargo_mnt', 'Cargo to UB (₮)', 'number')}
+                {field('notes', 'Note')}
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <Button onClick={saveEdit}>Save</Button>
+                <Button variant="ghost" onClick={() => setEditing(false)}>Cancel</Button>
+                <span style={{ flex: 1 }} />
+                <Button variant="danger" onClick={deleteBatch}>Delete batch</Button>
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
+              {!batch.tracking_no && (
+                <Button variant="secondary" onClick={() => {
+                  const t = window.prompt('Tracking number (e.g. DPK317266208959)');
+                  if (t && t.trim()) update({ tracking_no: t.trim(), shipped_date: todayStr() });
+                }}>Add tracking no.</Button>
+              )}
+              {!batch.arrived_date && (
+                <Button variant="secondary" onClick={() => update({ arrived_date: todayStr() })}>Arrived in UB today</Button>
+              )}
+              <Button variant="ghost" onClick={startEdit}>Edit</Button>
+            </div>
+          )}
+          {error && <p style={{ color: THEME.danger, fontSize: 13, marginTop: 8 }}>{error}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PrintingPage({ onOpenOrder }) {
+  const [batches, setBatches] = useState(null);
+  const [orders, setOrders] = useState([]);
+  const [checks, setChecks] = useState([]);
+  const [filter, setFilter] = useState('all');
+  const [adding, setAdding] = useState(false);
+  const [error, setError] = useState(null);
+
+  useEffect(() => { load(); }, []);
+
+  async function load() {
+    const [b, o, c] = await Promise.all([
+      supabase.from('print_batches').select('*, print_batch_items(*)')
+        .order('sent_date', { ascending: false }).order('id', { ascending: false }),
+      supabase.from('orders').select('id, order_number, child_name, tier, edition, cover_color, status, created_at')
+        .gte('created_at', PRINT_SINCE).order('created_at', { ascending: true }).limit(5000),
+      supabase.from('print_check').select('*'),
+    ]);
+    const err = b.error || o.error || c.error;
+    if (err) { setError(err.message); return; }
+    setError(null);
+    setBatches(b.data); setOrders(o.data); setChecks(c.data);
+  }
+
+  async function openOrder(orderNumber) {
+    const { data } = await supabase.from('orders').select('*').eq('order_number', orderNumber).maybeSingle();
+    if (data) onOpenOrder(data);
+  }
+
+  if (error) {
+    return (
+      <div style={card}>
+        <p style={{ color: THEME.danger, marginBottom: 8 }}>Couldn't load printing: {error}</p>
+        <p style={{ fontSize: 13, color: THEME.textSoft }}>
+          If it says print_batches doesn't exist, run schema/migration_print_batches.sql in Supabase → SQL Editor once.
+        </p>
+      </div>
+    );
+  }
+  if (!batches) return <p style={{ color: THEME.textSoft }}>Loading…</p>;
+
+  const ordersByNumber = Object.fromEntries(orders.map((o) => [o.order_number, o]));
+  const batchedNumbers = new Set(batches.flatMap((b) => (b.print_batch_items || [])
+    .filter((i) => !i.is_reprint && i.order_number).map((i) => i.order_number)));
+  const shown = batches.filter((b) => filter === 'all' || batchState(b).key === filter);
+  const counts = { waiting: 0, transit: 0, arrived: 0 };
+  batches.forEach((b) => { counts[batchState(b).key]++; });
+  const chip = (key, label) => (
+    <button type="button" onClick={() => setFilter(key)}
+            style={{ ...buttonStyle(filter === key ? 'primary' : 'secondary'), padding: '7px 16px', fontSize: 12 }}>{label}</button>
+  );
+
+  return (
+    <div>
+      <div style={{ ...card, marginBottom: 20, borderColor: checks.length ? 'rgba(192,83,58,0.45)' : THEME.border }}>
+        <h2 style={{ ...heading, fontSize: 18, marginBottom: 10 }}>
+          {checks.length ? `Needs attention (${checks.length})` : '✓ Every paid book is with the printer'}
+        </h2>
+        {checks.length ? (
+          <table width="100%" style={{ borderCollapse: 'collapse' }}>
+            <tbody>
+              {checks.map((c, i) => (
+                <tr key={i} style={{ borderTop: `1px solid ${THEME.border}` }}>
+                  <td style={{ ...tdStyle, color: THEME.danger, fontWeight: 700, whiteSpace: 'nowrap' }}>{CHECK_LABELS[c.issue] || c.issue}</td>
+                  <td style={{ ...tdStyle, fontWeight: 700 }}>{c.child_name || ''}</td>
+                  <td style={tdStyle}>
+                    {c.order_number && (
+                      <a href="#" onClick={(e) => { e.preventDefault(); openOrder(c.order_number); }}
+                         style={{ color: THEME.terraDeep, fontFamily: 'monospace', fontSize: 12 }}>{c.order_number}</a>
+                    )}
+                    {c.printer_order_no && <div style={{ fontFamily: 'monospace', fontSize: 12, color: THEME.textSoft }}>{c.printer_order_no}</div>}
+                  </td>
+                  <td style={tdStyle}>{c.status && <StatusPill status={c.status} />}</td>
+                  <td style={{ ...tdStyle, color: THEME.textSoft }}>{c.since ? fmtDate(c.since + 'T00:00:00') : ''}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <p style={{ fontSize: 13, color: THEME.textSoft }}>No paid orders are waiting to be sent, and no batch is stuck.</p>
+        )}
+        <p style={{ fontSize: 12, color: THEME.textSoft, marginTop: 10 }}>
+          Can't see: a customer who paid but whose order still says "Pending payment" — check the bank statement for those.
+        </p>
+      </div>
+
+      {adding ? (
+        <NewBatchForm orders={orders} batchedNumbers={batchedNumbers}
+                      onSaved={() => { setAdding(false); load(); }} onCancel={() => setAdding(false)} />
+      ) : (
+        <div style={{ marginBottom: 20 }}><Button onClick={() => setAdding(true)}>+ Add printer order</Button></div>
+      )}
+
+      <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
+        {chip('all', `All (${batches.length})`)}
+        {chip('waiting', `Waiting to ship (${counts.waiting})`)}
+        {chip('transit', `On the way (${counts.transit})`)}
+        {chip('arrived', `Arrived (${counts.arrived})`)}
+      </div>
+      {shown.map((b) => (
+        <BatchCard key={b.id} batch={b} ordersByNumber={ordersByNumber} onChanged={load} onOpenOrder={openOrder} />
+      ))}
+      {!shown.length && <p style={{ color: THEME.textSoft }}>No batches here.</p>}
+    </div>
+  );
+}
+
 export default function App() {
   const [session, setSession] = useState(null);
   const [selectedOrder, setSelectedOrder] = useState(null);
@@ -1874,14 +2324,17 @@ export default function App() {
     <div style={pageWrap}>
       <div style={{ maxWidth: 960, margin: '0 auto' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 28 }}>
-          <h1 style={{ ...heading, fontSize: 30 }}>Amiya Publishing — {page === 'codes' ? 'Codes & gift cards' : page === 'stats' ? 'Weekly numbers' : 'Orders'}</h1>
+          <h1 style={{ ...heading, fontSize: 30 }}>Amiya Publishing — {page === 'codes' ? 'Codes & gift cards' : page === 'stats' ? 'Weekly numbers' : page === 'printing' ? 'Printing' : 'Orders'}</h1>
           <div style={{ display: 'flex', gap: 6 }}>
             <Button variant={page === 'orders' ? 'primary' : 'ghost'} onClick={() => { setPage('orders'); setSelectedOrder(null); setShowNewOrder(false); }}>Orders</Button>
+            <Button variant={page === 'printing' ? 'primary' : 'ghost'} onClick={() => setPage('printing')}>Printing</Button>
             <Button variant={page === 'codes' ? 'primary' : 'ghost'} onClick={() => setPage('codes')}>Codes & gift cards</Button>
             <Button variant={page === 'stats' ? 'primary' : 'ghost'} onClick={() => setPage('stats')}>Numbers</Button>
           </div>
         </div>
-        {page === 'codes' ? (
+        {page === 'printing' ? (
+          <PrintingPage onOpenOrder={(o) => { setShowNewOrder(false); setSelectedOrder(o); setPage('orders'); }} />
+        ) : page === 'codes' ? (
           <CodesPage />
         ) : page === 'stats' ? (
           <StatsPage />
