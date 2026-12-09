@@ -2202,8 +2202,39 @@ function PrintingPage({ onOpenOrder }) {
   const [filter, setFilter] = useState('all');
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState(null);
+  const [qpay, setQpay] = useState(null);
 
   useEffect(() => { load(); }, []);
+
+  // Asks QPay about every order still "Pending payment" from the last 30
+  // days (website function netlify/functions/qpay-recheck.js). Any that
+  // QPay says is paid becomes "New", exactly as if the callback had arrived.
+  async function checkQPay() {
+    let total = { checked: 0, found: [], errors: [] };
+    setQpay({ ...total, running: true });
+    const { data: { session } } = await supabase.auth.getSession();
+    let next = null;
+    for (let page = 0; page < 30; page++) {
+      let res, body;
+      try {
+        res = await fetch(`${SITE_URL}/.netlify/functions/qpay-recheck`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+          body: JSON.stringify({ days: 30, next }),
+        });
+        body = await res.json();
+      } catch (e) {
+        setQpay({ ...total, running: false, error: e.message }); return;
+      }
+      if (!res.ok) { setQpay({ ...total, running: false, error: body.error || `error ${res.status}` }); return; }
+      total = { checked: total.checked + body.checked, found: [...total.found, ...body.found], errors: [...total.errors, ...body.errors] };
+      setQpay({ ...total, running: true });
+      next = body.next;
+      if (!next) break;
+    }
+    setQpay({ ...total, running: false, done: true });
+    load();
+  }
 
   async function load() {
     const [b, o, c] = await Promise.all([
@@ -2276,9 +2307,35 @@ function PrintingPage({ onOpenOrder }) {
         ) : (
           <p style={{ fontSize: 13, color: THEME.textSoft }}>No paid orders are waiting to be sent, and no batch is stuck.</p>
         )}
-        <p style={{ fontSize: 12, color: THEME.textSoft, marginTop: 10 }}>
-          Can't see: a customer who paid but whose order still says "Pending payment" — check the bank statement for those.
-        </p>
+        <div style={{ marginTop: 14, paddingTop: 14, borderTop: `1px solid ${THEME.border}` }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <Button variant="secondary" onClick={checkQPay} disabled={qpay && qpay.running}>
+              {qpay && qpay.running ? `Checking QPay… (${qpay.checked})` : 'Check QPay payments'}
+            </Button>
+            <span style={{ fontSize: 12, color: THEME.textSoft }}>
+              Asks QPay about every order still "Pending payment" from the last 30 days, in case a payment confirmation never arrived.
+            </span>
+          </div>
+          {qpay && qpay.error && (
+            <p style={{ color: THEME.danger, fontSize: 13, marginTop: 10 }}>QPay check stopped: {qpay.error}</p>
+          )}
+          {qpay && qpay.done && (
+            <div style={{ fontSize: 13, marginTop: 10 }}>
+              {qpay.found.length ? (
+                <p style={{ color: '#4A8F5C', fontWeight: 700 }}>
+                  Found {qpay.found.length} paid: {qpay.found.map((f) => f.kind === 'order'
+                    ? `${f.child_name} (${f.order_number})` : `gift card for ${f.to_name}`).join(', ')}.
+                  {' '}Orders are now "New" and you got the usual order email for each.
+                </p>
+              ) : (
+                <p style={{ color: THEME.textMid }}>Checked {qpay.checked} unpaid orders and gift cards — none of them were paid.</p>
+              )}
+              {qpay.errors.length > 0 && (
+                <p style={{ color: THEME.danger }}>Couldn't check {qpay.errors.length}: {qpay.errors.map((e) => e.id).join(', ')}</p>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {adding ? (
