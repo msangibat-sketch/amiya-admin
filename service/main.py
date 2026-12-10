@@ -54,6 +54,7 @@ class GenerateRequest(BaseModel):
     letter_variants: List[LetterVariant]
     edition: str = "classic"            # "classic" | "new_year"
     cover_color: Optional[str] = None   # "blue" | "green" | "red" (New Year only)
+    page_set: Optional[str] = None      # one-off replacement pages, see assembly/page_sets.py
 
 
 class GenerateResponse(BaseModel):
@@ -412,16 +413,26 @@ def generate_book(req: GenerateRequest):
     from assembly.stitch import stitch_all, split_for_digital
     from assembly.cover import build_digital_cover_page
     from assembly.letters import SPREAD_W_MM, SPREAD_H_MM
+    from assembly import page_sets
 
-    print_pdf_path, digital_skip_pages = stitch_all(
-        asset_root=asset_root,
-        name=req.child_name,
-        gender=req.gender,
-        dedication_text=req.dedication_text,
-        photo_path=photo_path,
-        letter_variants=[lv.dict() for lv in req.letter_variants],
-        out_dir=job_dir,
-    )
+    try:
+        page_set_files = page_sets.fetch(req.page_set, SUPABASE_URL, SUPABASE_SERVICE_KEY, job_dir)
+    except page_sets.PageSetError as e:
+        raise HTTPException(400, str(e))
+
+    try:
+        print_pdf_path, digital_skip_pages = stitch_all(
+            asset_root=asset_root,
+            name=req.child_name,
+            gender=req.gender,
+            dedication_text=req.dedication_text,
+            photo_path=photo_path,
+            letter_variants=[lv.dict() for lv in req.letter_variants],
+            out_dir=job_dir,
+            page_set_files=page_set_files,
+        )
+    except page_sets.PageSetError as e:
+        raise HTTPException(400, str(e))
 
     digital_cover_path = os.path.join(job_dir, "digital_cover.pdf")
     build_digital_cover_page(
