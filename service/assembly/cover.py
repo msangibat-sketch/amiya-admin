@@ -79,6 +79,7 @@ SPINE_TABLE_MM = {
     58: 20.5,
     60: 21, 62: 21,
     64: 21.5,
+    68: 22.5,  # confirmed by Solo Dec 2026 (13-letter name)
 }
 
 
