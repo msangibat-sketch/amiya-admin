@@ -174,6 +174,46 @@ function EditionTag({ order }) {
   );
 }
 
+// One-off replacement pages (front endpaper + whole ending spread) for a
+// special order, e.g. a company order. The files live in Supabase Storage,
+// bucket custom-pages/<set>/ -- see service/assembly/page_sets.py.
+const COMPANY_PAGE_SET = 'company';
+
+function PageSetSection({ order, onChanged }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+  const on = order.page_set === COMPANY_PAGE_SET;
+
+  async function toggle() {
+    setSaving(true);
+    setError(null);
+    const patch = { page_set: on ? null : COMPANY_PAGE_SET };
+    const { error: err } = await supabase.from('orders').update(patch).eq('id', order.id);
+    setSaving(false);
+    if (err) { setError(err.message); return; }
+    onChanged(patch);
+  }
+
+  return (
+    <div style={{ margin: '0 0 8px' }}>
+      <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+        <input type="checkbox" checked={on} disabled={saving} onChange={toggle} />
+        <strong style={{ color: THEME.textMid }}>Company pages</strong>
+        <span style={{ fontSize: 12, color: THEME.textSoft }}>(company endpapers + last page)</span>
+      </label>
+      {order.page_set && order.page_set !== COMPANY_PAGE_SET && (
+        <p style={{ fontSize: 12, color: THEME.textSoft, margin: '4px 0 0' }}>Page set: {order.page_set}</p>
+      )}
+      {order.print_pdf_url && (
+        <p style={{ fontSize: 12, color: THEME.textSoft, margin: '4px 0 0' }}>
+          Regenerate the book after changing this.
+        </p>
+      )}
+      {error && <p style={{ fontSize: 12, color: THEME.danger, margin: '4px 0 0' }}>{error}</p>}
+    </div>
+  );
+}
+
 function EditionSection({ order, onChanged }) {
   const [editing, setEditing] = useState(false);
   const [edition, setEdition] = useState(order.edition || 'classic');
@@ -1270,6 +1310,7 @@ function OrderDetail({ order, onBack, onChanged, animalNames }) {
           letter_variants: order.letter_variants,
           edition: order.edition || 'classic',
           cover_color: isNewYear(order) ? order.cover_color : null,
+          page_set: order.page_set || null,
         }),
       });
       if (!res.ok) {
@@ -1362,6 +1403,7 @@ function OrderDetail({ order, onBack, onChanged, animalNames }) {
           <p style={{ margin: '0 0 8px' }}><strong style={{ color: THEME.textMid }}>Gender:</strong> {order.gender}</p>
           <p style={{ margin: '0 0 8px' }}><strong style={{ color: THEME.textMid }}>Tier:</strong> {order.tier}</p>
           <EditionSection key={`${order.edition}-${order.cover_color}`} order={order} onChanged={onChanged} />
+          <PageSetSection order={order} onChanged={onChanged} />
           {order.promo_code && (
             <p style={{ margin: '0 0 8px' }}><strong style={{ color: THEME.textMid }}>Code used:</strong> {order.promo_code}
               {order.discount_amount != null && <span style={{ color: THEME.textSoft }}> (−₮{Number(order.discount_amount).toLocaleString('en-US')})</span>}</p>

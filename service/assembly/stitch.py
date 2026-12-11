@@ -44,10 +44,13 @@ def normalize_name_case(name):
 
 
 def stitch_all(asset_root, name, gender, dedication_text, photo_path,
-                letter_variants, out_dir):
+                letter_variants, out_dir, page_set_files=None):
     """
     letter_variants: list of dicts like {"key": "a", "case": "u", "variant": "1"}
     representing the child's name, in order.
+
+    page_set_files: optional {"front_endpaper": path, "ending": path} from
+    page_sets.fetch -- one-off replacement pages for a special order.
 
     Returns path to the finished print-ready spread PDF.
     """
@@ -63,6 +66,11 @@ def stitch_all(asset_root, name, gender, dedication_text, photo_path,
     from .editions import style_for
     build_hello_test(os.path.join(spreads_dir, f"hello_{gender}.pdf"), name, hello_out,
                      layout=style_for(asset_root).get("hello_layout"))
+    page_set_files = page_set_files or {}
+    if page_set_files.get("front_endpaper"):
+        from .page_sets import apply_front_endpaper
+        apply_front_endpaper(hello_out, page_set_files["front_endpaper"])
+        print(f"[{name}] hello: front endpaper replaced from page set")
     piece_paths.append(hello_out)
     print(f"[{name}] hello done -> {hello_out} (exists: {os.path.exists(hello_out)})")
 
@@ -120,8 +128,16 @@ def stitch_all(asset_root, name, gender, dedication_text, photo_path,
     piece_paths.append(reveal_out)
     print(f"[{name}] reveal done -> {reveal_out} (exists: {os.path.exists(reveal_out)})")
 
-    # 8. Ending spread (fixed, no variation)
-    piece_paths.append(os.path.join(spreads_dir, "ending.pdf"))
+    # 8. Ending spread (fixed, no variation -- unless a page set replaces it)
+    if page_set_files.get("ending"):
+        from .page_sets import check_ending
+        hello_doc = fitz.open(hello_out)
+        check_ending(page_set_files["ending"], hello_doc[0].rect)
+        hello_doc.close()
+        piece_paths.append(page_set_files["ending"])
+        print(f"[{name}] ending replaced from page set")
+    else:
+        piece_paths.append(os.path.join(spreads_dir, "ending.pdf"))
 
     print(f"[{name}] TOTAL PIECES: {len(piece_paths)}")
     for p in piece_paths:
